@@ -1,0 +1,11 @@
+.cache/
+__pycache__/
+*.pyc
+.env*
+.venv/
+token.txt
+*.safetensors
+*.ply
+*.glb
+*.stl
+assets/
