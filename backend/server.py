@@ -3,10 +3,11 @@ from pathlib import Path
 from datetime import datetime, timezone
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from engine import ROOT,DATA,Image,inference,generate
+import protection as policy
 from django.conf import settings
 settings.configure(SECRET_KEY=secrets.token_urlsafe(48),DEBUG=False,ROOT_URLCONF=__name__,
-    ALLOWED_HOSTS=['localhost','127.0.0.1'],INSTALLED_APPS=[],
-    MIDDLEWARE=['django.middleware.security.SecurityMiddleware','django.middleware.common.CommonMiddleware'],
+    ALLOWED_HOSTS=['localhost','127.0.0.1','orbit.radish-mu.cloud'],INSTALLED_APPS=[],
+    MIDDLEWARE=['protection.protect','django.middleware.security.SecurityMiddleware','django.middleware.common.CommonMiddleware'],
     DATA_UPLOAD_MAX_NUMBER_FILES=1,DATA_UPLOAD_MAX_NUMBER_FIELDS=8,APPEND_SLASH=False)
 from django.core.wsgi import get_wsgi_application
 from django.http import FileResponse,JsonResponse,HttpResponseRedirect
@@ -18,7 +19,7 @@ from PIL import ImageOps
 jobs=DATA/'jobs'
 jobs.mkdir(exist_ok=True)
 pending=queue.Queue(10)
-lock=threading.Lock()
+lock=policy.guard
 state='warming_up'
 def error(code,msg,status):
     return JsonResponse({'error':dict(code=code,message=msg)},status=status)
@@ -34,7 +35,7 @@ def health(request):
     return JsonResponse(dict(photo_worker=state,queue_length=pending.qsize(),video_worker='disabled'))
 @require_POST
 def upload(request):
-    if request.headers.get('Sec-Fetch-Site')=='cross-site' or request.headers.get('Origin') not in (None,request.scheme+'://'+request.get_host()):
+    if request.headers.get('Sec-Fetch-Site')=='cross-site' or request.headers.get('Origin') not in (None,('https' if request.get_host()=='orbit.radish-mu.cloud' else request.scheme)+'://'+request.get_host()):
         return error('forbidden','다른 사이트에서 요청할 수 없습니다.',403)
     f=request.FILES.get('file')
     if not f:return error('bad_file','사진을 선택해 주세요.',400)
@@ -49,18 +50,39 @@ def upload(request):
     except (ValueError,OSError,Image.DecompressionBombError,SyntaxError):
         return error('bad_file','JPG, PNG, WEBP 사진을 확인해 주세요.',400)
     if state!='ready':return error('warming_up','모델 준비 중입니다.',503)
-    out=jobs/('p_'+secrets.token_hex(16));out.mkdir()
-    im.save(out/'source.png')
-    now=time.time()
+    token=request.COOKIES.get('orbit_owner','')
+    if not policy.re.fullmatch('[a-f0-9]{64}',token):
+        token=secrets.token_hex(32)
     with lock:
         if pending.full():
-            shutil.rmtree(out)
             return error('queue_full','대기열이 가득 찼습니다.',503)
-        pos=pending.qsize()+1
-        info=dict(job_id=out.name,kind='photo',status='queued',queue_position=pos,created_at=datetime.now(timezone.utc).isoformat())
-        (out/'state.json').write_text(json.dumps(info))
-        pending.put_nowait((out,kind,mode,now))
-    return JsonResponse(info,status=202)
+        policy.sweep(jobs)
+        if not policy.room(jobs):
+            return error('storage_full','저장 공간이 가득 찼습니다. 잠시 후 다시 시도해 주세요.',507)
+        out=jobs/('p_'+secrets.token_hex(16))
+        out.mkdir()
+        try:
+            (out/'owner').write_text(policy.hashlib.sha256(token.encode()).hexdigest())
+            im.save(out/'source.png')
+            info=dict(job_id=out.name,kind='photo',status='queued',queue_position=pending.qsize()+1,
+                      created_at=datetime.now(timezone.utc).isoformat())
+            (out/'state.json').write_text(json.dumps(info))
+            pending.put_nowait((out,kind,mode,time.time()))
+        except Exception:
+            for f in out.iterdir():f.unlink()
+            out.rmdir()
+            raise
+    response=JsonResponse(info,status=202)
+    response.set_cookie('orbit_owner',token,httponly=True,secure=request.get_host()=='orbit.radish-mu.cloud',
+                        samesite='Strict',max_age=86400)
+    return response
+def owned(view):
+    def check(request,id):
+        with lock:
+            if not policy.authorize(request,jobs/id):return missing()
+            return view(request,id)
+    return check
+@owned
 def status(request,id):
     out=jobs/id
     if not (out/'state.json').exists():return missing()
@@ -71,6 +93,7 @@ def status(request,id):
             data['queue_position']=next((i for i,x in enumerate(pending.queue,1) if x[0]==out),1)
         data['estimate_s']=10*data['queue_position']
     return JsonResponse(data)
+@owned
 def similar(request,id):
     from idol_compress.embedding import load
     out=jobs/id
@@ -88,9 +111,16 @@ def similar(request,id):
             similarity=float(query@load(folder/'model_embedding.json'))))
     return JsonResponse(dict(job_id=id,items=sorted(items,key=lambda r:-r['similarity'])[:limit]))
 def media(request,group,id,file):
-    p=DATA/group/id/file
-    if not p.is_file():return missing()
-    return FileResponse(p.open('rb'),as_attachment=p.suffix in ('.stl','.glb'))
+    with lock:
+        p=DATA/group/id/file
+        if group=='jobs' and (not policy.authorize(request,p.parent) or read(p.parent)['status']!='done'):
+            return missing()
+        if not p.is_file() or p.is_symlink() or p.resolve().parent!=(DATA/group).resolve()/id:return missing()
+        return FileResponse(p.open('rb'),as_attachment=p.suffix in ('.stl','.glb'))
+def cleaner():
+    while True:
+        time.sleep(30)
+        policy.sweep(jobs)
 def worker():
     global state
     mode='fast'
@@ -135,8 +165,11 @@ app=get_wsgi_application()
 if __name__=='__main__':
     from waitress import serve as run
     for f in jobs.glob('*/state.json'):
+        if not policy.valid(f.parent) or f.is_symlink():continue
         if read(f.parent)['status'] in ('running','queued'):
             record(f.parent,status='failed',error=dict(code='failed',message='서버가 재시작되었습니다.'))
             (f.parent/'source.png').unlink(missing_ok=True)
+    policy.sweep(jobs)
+    threading.Thread(target=cleaner,daemon=True).start()
     threading.Thread(target=worker,daemon=True).start()
     run(app,host='127.0.0.1',port=8797,threads=4,max_request_body_size=64*1024**2)
