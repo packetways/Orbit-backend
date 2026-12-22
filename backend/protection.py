@@ -43,7 +43,7 @@ def sweep(root):
             except (OSError, ValueError):
                 continue
 
-def room(root):
+def usage(root):
     import json
     used=0
     for folder in root.iterdir():
@@ -54,7 +54,11 @@ def room(root):
         if state.exists() and json.loads(state.read_text())['status'] in ('queued','running'):
             size=max(size,RESERVE)
         used+=size
-    return used+RESERVE<=LIMIT
+    return used
+
+def room(root):
+    db = root.parent/'community.sqlite3'
+    return usage(root)+(db.stat().st_size if db.exists() else 0)+RESERVE <= LIMIT
 
 def authorize(request,folder):
     token=request.COOKIES.get('orbit_owner','')

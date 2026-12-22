@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from engine import ROOT,DATA,Image,inference,generate
 import protection as policy
+import community
 from django.conf import settings
 settings.configure(SECRET_KEY=secrets.token_urlsafe(48),DEBUG=False,ROOT_URLCONF=__name__,
     ALLOWED_HOSTS=['localhost','127.0.0.1','orbit.radish-mu.cloud'],INSTALLED_APPS=[],
@@ -32,7 +33,7 @@ def record(out,**values):
 def read(out):
     with lock:return json.loads((out/'state.json').read_text(encoding='utf8'))
 def health(request):
-    return JsonResponse(dict(photo_worker=state,queue_length=pending.qsize(),video_worker='disabled'))
+    return JsonResponse(dict(photo_worker=state,queue_length=pending.qsize(),video_worker='disabled',community='ready'))
 @require_POST
 def upload(request):
     if request.headers.get('Sec-Fetch-Site')=='cross-site' or request.headers.get('Origin') not in (None,('https' if request.get_host()=='orbit.radish-mu.cloud' else request.scheme)+'://'+request.get_host()):
@@ -153,7 +154,7 @@ def worker():
         finally:
             (out/'source.png').unlink(missing_ok=True)
             pending.task_done()
-urlpatterns=[
+urlpatterns=community.routes(jobs)+[
     path('',lambda r:HttpResponseRedirect('/app/')),
     path('app/',serve,dict(document_root=ROOT/'frontend/app',path='index.html')),
     re_path(r'^(?P<path>(?:app|vendor|viewer)/.+)$',serve,dict(document_root=ROOT/'frontend')),
