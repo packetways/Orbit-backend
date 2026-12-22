@@ -9,13 +9,14 @@ LIMIT = 10_000_000_000
 TTL = 3600
 # 32 MP RGBA PNG plus the fixed 131072 splats, input and mesh exports.
 RESERVE = 192 * 1024**2
+VIDEO_RESERVE = 256 * 1024**2
 guard = threading.RLock()
-allowed = {'source.png','state.json','state.tmp','owner','model.ply','model_camera.json',
+allowed = {'source.mp4','scene.ply','model.sog','MODEL_USAGE_NOTICE.txt','source.png','state.json','state.tmp','owner','model.ply','model_camera.json',
            'model_input.png','model_run.json','model_embedding.json','model.glb',
            'model.stl','thumb.jpg','info.json'}
 
 def valid(folder):
-    return bool(re.fullmatch('p_[0-9a-f]{32}', folder.name)) and not (
+    return bool(re.fullmatch('[pv]_[0-9a-f]{32}', folder.name)) and not (
         folder.is_symlink() or folder.is_junction()) and folder.is_dir()
 
 def expired(folder, now):
@@ -52,13 +53,13 @@ def usage(root):
         size=sum(f.stat().st_size for f in folder.iterdir() if f.is_file())
         state=folder/'state.json'
         if state.exists() and json.loads(state.read_text())['status'] in ('queued','running'):
-            size=max(size,RESERVE)
+            size=max(size,VIDEO_RESERVE if folder.name.startswith('v_') else RESERVE)
         used+=size
     return used
 
-def room(root):
+def room(root, reserve=RESERVE):
     db = root.parent/'community.sqlite3'
-    return usage(root)+(db.stat().st_size if db.exists() else 0)+RESERVE <= LIMIT
+    return usage(root)+(db.stat().st_size if db.exists() else 0)+reserve <= LIMIT
 
 def authorize(request,folder):
     token=request.COOKIES.get('orbit_owner','')

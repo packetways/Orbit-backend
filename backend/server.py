@@ -5,6 +5,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 from engine import ROOT,DATA,Image,inference,generate
 import protection as policy
 import community
+import video
 from django.conf import settings
 settings.configure(SECRET_KEY=secrets.token_urlsafe(48),DEBUG=False,ROOT_URLCONF=__name__,
     ALLOWED_HOSTS=['localhost','127.0.0.1','orbit.radish-mu.cloud'],INSTALLED_APPS=[],
@@ -28,7 +29,7 @@ def missing():
     return error('not_found','작업을 찾지 못했습니다.',404)
 def record(out,**values):
     tmp=out/'state.tmp'
-    tmp.write_text(json.dumps(dict(job_id=out.name,kind='photo',**values)),encoding='utf8')
+    tmp.write_text(json.dumps(dict(job_id=out.name,kind='video' if out.name.startswith('v_') else 'photo',**values)),encoding='utf8')
     with lock:tmp.replace(out/'state.json')
 def read(out):
     with lock:return json.loads((out/'state.json').read_text(encoding='utf8'))
@@ -54,38 +55,66 @@ def app_page(request):
     return response
 
 
+VIDEO_SCOPE = video.scope()
+
+
+def video_enabled(request):
+    return VIDEO_SCOPE == 'research' or (
+        VIDEO_SCOPE == 'local' and request.get_host().split(':')[0] in ('localhost','127.0.0.1')
+        and 'CF-Connecting-IP' not in request.headers and request.META.get('REMOTE_ADDR') == '127.0.0.1'
+    )
+
+
 def health(request):
-    return JsonResponse(dict(photo_worker=state,queue_length=pending.qsize(),video_worker='disabled',community='ready'))
+    return JsonResponse(dict(photo_worker=state,queue_length=pending.qsize(),video_worker=state if video_enabled(request) else 'disabled',community='ready'))
 @require_POST
-def upload(request):
+def upload(request, is_video=False):
     if request.headers.get('Sec-Fetch-Site')=='cross-site' or request.headers.get('Origin') not in (None,('https' if request.get_host()=='orbit.radish-mu.cloud' else request.scheme)+'://'+request.get_host()):
         return error('forbidden','다른 사이트에서 요청할 수 없습니다.',403)
+    if is_video and not video_enabled(request):
+        return error('not_implemented','영상 처리가 꺼져 있습니다.',501)
     f=request.FILES.get('file')
-    if not f:return error('bad_file','사진을 선택해 주세요.',400)
-    if f.size>60*1024**2:return error('too_large','60MB 이하 사진을 사용해 주세요.',413)
-    mode=request.POST.get('mode','fast');kind=request.POST.get('photo_kind','real')
-    if mode not in ('fast','quality') or kind not in ('real','synthetic') or request.POST.get('fit_camera','true') not in ('true','false'):
-        return error('bad_request','지원하지 않는 설정입니다.',400)
-    try:
-        with Image.open(f,formats=['PNG','JPEG','WEBP']) as im:
-            if im.width*im.height>32000000 or max(im.size)>6*min(im.size):raise ValueError()
-            im=ImageOps.exif_transpose(im).convert('RGBA')
-    except (ValueError,OSError,Image.DecompressionBombError,SyntaxError):
-        return error('bad_file','JPG, PNG, WEBP 사진을 확인해 주세요.',400)
+    if is_video:
+        if f and f.size>video.LIMIT:
+            return error('too_large','200MB 이하 영상을 사용해 주세요.',413)
+        if not f or not video.validate(f):
+            return error('bad_file','60초 이내의 MP4 또는 MOV 영상을 확인해 주세요.',400)
+        kind,mode='video',None
+    else:
+        if not f:return error('bad_file','사진을 선택해 주세요.',400)
+        if f.size>60*1024**2:return error('too_large','60MB 이하 사진을 사용해 주세요.',413)
+        mode=request.POST.get('mode','fast');kind=request.POST.get('photo_kind','real')
+        if mode not in ('fast','quality') or kind not in ('real','synthetic') or request.POST.get('fit_camera','true') not in ('true','false'):
+            return error('bad_request','지원하지 않는 설정입니다.',400)
+        try:
+            with Image.open(f,formats=['PNG','JPEG','WEBP']) as im:
+                if im.width*im.height>32000000 or max(im.size)>6*min(im.size):raise ValueError()
+                im=ImageOps.exif_transpose(im).convert('RGBA')
+        except (ValueError,OSError,Image.DecompressionBombError,SyntaxError):
+            return error('bad_file','JPG, PNG, WEBP 사진을 확인해 주세요.',400)
     if state!='ready':return error('warming_up','모델 준비 중입니다.',503)
     token = owner_token(request) or secrets.token_hex(32)
     with lock:
+        if is_video:
+            with pending.mutex:
+                if sum(row[1]=='video' for row in pending.queue)>=2:
+                    return error('queue_full','동영상 대기열이 가득 찼습니다.',503)
         if pending.full():
             return error('queue_full','대기열이 가득 찼습니다.',503)
         policy.sweep(jobs)
-        if not policy.room(jobs):
+        if not policy.room(jobs,policy.VIDEO_RESERVE if is_video else policy.RESERVE):
             return error('storage_full','저장 공간이 가득 찼습니다. 잠시 후 다시 시도해 주세요.',507)
-        out=jobs/('p_'+secrets.token_hex(16))
+        out=jobs/(('v_' if is_video else 'p_')+secrets.token_hex(16))
         out.mkdir()
         try:
             (out/'owner').write_text(policy.hashlib.sha256(token.encode()).hexdigest())
-            im.save(out/'source.png')
-            info=dict(job_id=out.name,kind='photo',status='queued',queue_position=pending.qsize()+1,
+            if is_video:
+                with (out/'source.mp4').open('wb') as dest:
+                    for chunk in f.chunks():
+                        dest.write(chunk)
+            else:
+                im.save(out/'source.png')
+            info=dict(job_id=out.name,kind='video' if is_video else 'photo',status='queued',queue_position=pending.qsize()+1,
                       created_at=datetime.now(timezone.utc).isoformat())
             (out/'state.json').write_text(json.dumps(info))
             pending.put_nowait((out,kind,mode,time.time()))
@@ -97,6 +126,7 @@ def upload(request):
     return set_owner(request, response, token)
 def owned(view):
     def check(request,id):
+        if id.startswith('v_') and not video_enabled(request):return missing()
         with lock:
             if not policy.authorize(request,jobs/id):return missing()
             return view(request,id)
@@ -139,6 +169,7 @@ def similar(request,id):
     if read(out)['status']!='done':return error('not_ready','작업이 완료되지 않았습니다.',409)
     try:limit=max(1,min(10,int(request.GET.get('limit',5))))
     except ValueError:return error('bad_request','잘못된 개수입니다.',400)
+    if id.startswith('v_'):return JsonResponse(dict(job_id=id,items=[]))
     items = []
     if vectors is not None:
         scores = vectors @ load(out/'model_embedding.json')
@@ -147,12 +178,16 @@ def similar(request,id):
     return JsonResponse(dict(job_id=id, items=items))
 
 def media(request,group,id,file):
+    if id.startswith('v_') and not video_enabled(request):return missing()
     with lock:
         p=DATA/group/id/file
         if group=='jobs' and (not policy.authorize(request,p.parent) or read(p.parent)['status']!='done'):
             return missing()
         if not p.is_file() or p.is_symlink() or p.resolve().parent!=(DATA/group).resolve()/id:return missing()
-        return FileResponse(p.open('rb'),as_attachment=p.suffix in ('.stl','.glb'))
+        response = FileResponse(p.open('rb'),as_attachment=p.suffix in ('.stl','.glb'))
+        if p.suffix == '.sog':
+            response['Link'] = f'</media/jobs/{id}/MODEL_USAGE_NOTICE.txt>; rel="license"'
+        return response
 def cleaner():
     while True:
         time.sleep(30)
@@ -168,6 +203,17 @@ def worker():
         try:
             start=time.time()
             def stage(s):record(out,status='running',stage=s,started=start)
+            if kind == 'video':
+                import gc, torch
+                if model:
+                    model.close()
+                    model=None
+                gc.collect()
+                torch.cuda.empty_cache()
+                result=video.generate(out,stage)
+                result.update(seconds=round(time.time()-start,2),wait_s=round(start-arrival,2))
+                record(out,status='done',result=result)
+                continue
             stage('find_object')
             if wanted!=mode or model is None:
                 if model:model.close()
@@ -184,19 +230,27 @@ def worker():
             record(out,status='done',result=result)
         except Exception as exc:
             traceback.print_exc()
+            if kind == 'video':
+                record(out,status='failed',error=dict(code='video_failed',message='영상의 3D 생성에 실패했습니다. 여러 각도에서 천천히 찍은 영상을 사용해 주세요.'))
+                continue
             empty='no object' in str(exc).lower() or 'only a pixel' in str(exc)
             record(out,status='failed',error=dict(code='no_object' if empty else 'failed',message='물체가 크게 나온 사진을 골라 주세요.' if empty else '3D 생성에 실패했습니다.'))
         finally:
-            (out/'source.png').unlink(missing_ok=True)
+            for name in ('source.png','source.mp4','scene.ply'):
+                (out/name).unlink(missing_ok=True)
+            if kind=='video':
+                import gc, torch
+                gc.collect()
+                torch.cuda.empty_cache()
             pending.task_done()
 urlpatterns=community.routes(jobs)+[
     path('',lambda r:HttpResponseRedirect('/app/')),
     path('app/', app_page), path('app/index.html', app_page),
     re_path(r'^(?P<path>(?:app|vendor|viewer)/.+)$',serve,dict(document_root=ROOT/'frontend')),
     path('api/v1/health',never_cache(health)),path('api/v1/jobs/photo',upload),
-    path('api/v1/jobs/video',lambda r:error('not_implemented','현재 사진만 지원합니다.',501)),
+    path('api/v1/jobs/video',upload,dict(is_video=True)),
     path('api/v1/jobs/<slug:id>',never_cache(status)),path('api/v1/jobs/<slug:id>/similar',similar),
-    re_path(r'^media/(?P<group>jobs|catalog)/(?P<id>[a-z0-9_-]+)/(?P<file>model\.(?:ply|glb|stl)|model_camera\.json|model_input\.png|thumb\.jpg)$',media)]
+    re_path(r'^media/(?P<group>jobs|catalog)/(?P<id>[a-z0-9_-]+)/(?P<file>MODEL_USAGE_NOTICE\.txt|model\.(?:ply|glb|stl|sog)|model_camera\.json|model_input\.png|thumb\.jpg)$',media)]
 app=get_wsgi_application()
 if __name__=='__main__':
     from waitress import serve as run
@@ -204,8 +258,9 @@ if __name__=='__main__':
         if not policy.valid(f.parent) or f.is_symlink():continue
         if read(f.parent)['status'] in ('running','queued'):
             record(f.parent,status='failed',error=dict(code='failed',message='서버가 재시작되었습니다.'))
-            (f.parent/'source.png').unlink(missing_ok=True)
+        for name in ('source.png','source.mp4','scene.ply'):
+            (f.parent/name).unlink(missing_ok=True)
     policy.sweep(jobs)
     threading.Thread(target=cleaner,daemon=True).start()
     threading.Thread(target=worker,daemon=True).start()
-    run(app,host='127.0.0.1',port=8797,threads=4,max_request_body_size=64*1024**2)
+    run(app,host='127.0.0.1',port=8797,threads=4,max_request_body_size=201*1024**2)
