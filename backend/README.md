@@ -37,3 +37,10 @@ http://127.0.0.1:8797/app/ 에서 사용한다. GPU ready가 출력되면 업로
 비공개 작업은 원래 만료 시각을 유지한다. SQLite 임시 저널은 합산 한도에서 제외한다.
 
 테스트는 의존성이 설치된 Python에서 python backend/test_community.py로 실행한다.
+
+## 첫 업로드와 카탈로그
+
+브라우저는 /app/ 또는 /app/index.html 응답에서 orbit_owner 쿠키를 받는다. API를 직접 병렬 호출할 때도 먼저 /app/을 한 번 요청하고 같은 쿠키를 공유한다. 첫 POST만으로 시작하는 단일 업로드도 지원한다.
+python backend/test_parallel.py는 별도 임시 저장소에서 GPU 없이 첫 10건의 소유권을 검증한다.
+
+카탈로그는 서버 시작 시 .cache/django/catalog 아래의 기존 model_embedding.json을 읽어 메모리에 보관한다. 추가 및 교체 후에는 작업이 없을 때 서버를 재시작한다.

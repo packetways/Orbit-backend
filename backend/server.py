@@ -32,6 +32,28 @@ def record(out,**values):
     with lock:tmp.replace(out/'state.json')
 def read(out):
     with lock:return json.loads((out/'state.json').read_text(encoding='utf8'))
+def owner_token(request):
+    token = request.COOKIES.get('orbit_owner', '')
+    return token if policy.re.fullmatch('[a-f0-9]{64}', token) else None
+
+
+def set_owner(request, response, token):
+    response.set_cookie('orbit_owner', token, httponly=True,
+                        secure=request.get_host() == 'orbit.radish-mu.cloud',
+                        samesite='Strict', max_age=86400)
+    return response
+
+
+@never_cache
+def app_page(request):
+    response = serve(request, path='index.html', document_root=ROOT/'frontend/app')
+    response['Cloudflare-CDN-Cache-Control'] = 'no-store'
+    response['Vary'] = 'Cookie'
+    if not owner_token(request):
+        set_owner(request, response, secrets.token_hex(32))
+    return response
+
+
 def health(request):
     return JsonResponse(dict(photo_worker=state,queue_length=pending.qsize(),video_worker='disabled',community='ready'))
 @require_POST
@@ -51,9 +73,7 @@ def upload(request):
     except (ValueError,OSError,Image.DecompressionBombError,SyntaxError):
         return error('bad_file','JPG, PNG, WEBP 사진을 확인해 주세요.',400)
     if state!='ready':return error('warming_up','모델 준비 중입니다.',503)
-    token=request.COOKIES.get('orbit_owner','')
-    if not policy.re.fullmatch('[a-f0-9]{64}',token):
-        token=secrets.token_hex(32)
+    token = owner_token(request) or secrets.token_hex(32)
     with lock:
         if pending.full():
             return error('queue_full','대기열이 가득 찼습니다.',503)
@@ -74,9 +94,7 @@ def upload(request):
             out.rmdir()
             raise
     response=JsonResponse(info,status=202)
-    response.set_cookie('orbit_owner',token,httponly=True,secure=request.get_host()=='orbit.radish-mu.cloud',
-                        samesite='Strict',max_age=86400)
-    return response
+    return set_owner(request, response, token)
 def owned(view):
     def check(request,id):
         with lock:
@@ -94,6 +112,25 @@ def status(request,id):
             data['queue_position']=next((i for i,x in enumerate(pending.queue,1) if x[0]==out),1)
         data['estimate_s']=10*data['queue_position']
     return JsonResponse(data)
+def load_catalog(root):
+    from idol_compress.embedding import load
+    import numpy as np
+
+    items, vectors = [], []
+    for entry in sorted(root.glob('*/info.json')):
+        folder = entry.parent
+        url = '/media/catalog/' + folder.name + '/'
+        items.append(dict(id='demo:' + folder.name,
+                          name=folder.name.split('-', 1)[-1].replace('-', ' '),
+                          source='demo', thumbnail_url=url+'thumb.jpg',
+                          model_url=url+'model.ply', camera_url=url+'model_camera.json'))
+        vectors.append(load(folder/'model_embedding.json'))
+    return items, np.stack(vectors) if vectors else None
+
+
+catalog, vectors = load_catalog(DATA/'catalog')
+
+
 @owned
 def similar(request,id):
     from idol_compress.embedding import load
@@ -102,15 +139,13 @@ def similar(request,id):
     if read(out)['status']!='done':return error('not_ready','작업이 완료되지 않았습니다.',409)
     try:limit=max(1,min(10,int(request.GET.get('limit',5))))
     except ValueError:return error('bad_request','잘못된 개수입니다.',400)
-    query=load(out/'model_embedding.json')
-    items=[]
-    for entry in (DATA/'catalog').glob('*/info.json'):
-        folder=entry.parent
-        url='/media/catalog/'+folder.name+'/'
-        items.append(dict(id='demo:'+folder.name,name=folder.name.split('-',1)[-1].replace('-',' '),source='demo',
-            thumbnail_url=url+'thumb.jpg',model_url=url+'model.ply',camera_url=url+'model_camera.json',
-            similarity=float(query@load(folder/'model_embedding.json'))))
-    return JsonResponse(dict(job_id=id,items=sorted(items,key=lambda r:-r['similarity'])[:limit]))
+    items = []
+    if vectors is not None:
+        scores = vectors @ load(out/'model_embedding.json')
+        indices = sorted(range(len(catalog)), key=scores.__getitem__, reverse=True)[:limit]
+        items = [dict(catalog[i], similarity=float(scores[i])) for i in indices]
+    return JsonResponse(dict(job_id=id, items=items))
+
 def media(request,group,id,file):
     with lock:
         p=DATA/group/id/file
@@ -156,7 +191,7 @@ def worker():
             pending.task_done()
 urlpatterns=community.routes(jobs)+[
     path('',lambda r:HttpResponseRedirect('/app/')),
-    path('app/',serve,dict(document_root=ROOT/'frontend/app',path='index.html')),
+    path('app/', app_page), path('app/index.html', app_page),
     re_path(r'^(?P<path>(?:app|vendor|viewer)/.+)$',serve,dict(document_root=ROOT/'frontend')),
     path('api/v1/health',never_cache(health)),path('api/v1/jobs/photo',upload),
     path('api/v1/jobs/video',lambda r:error('not_implemented','현재 사진만 지원합니다.',501)),
